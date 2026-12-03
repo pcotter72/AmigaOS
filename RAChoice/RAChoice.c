@@ -160,13 +160,14 @@ enum {
 /*****************************************************************************/
 
 static const char VersionTag[] __attribute__((used)) =
-    "$VER: RAChoice 1.5 (13.11.2026) Philippe CARPENTIER, CaffeineOS build";
+    "$VER: RAChoice 1.7 (29.11.2026) Philippe CARPENTIER, CaffeineOS build";
 
 /*****************************************************************************/
 
 struct Library *BitMapBase = NULL;      /* opened in GetReqImage() */
 struct Library *RequesterBase = NULL;   /* opened in main() */
 struct Image   *RequesterImage;
+Object         *ReqPicture = NULL;      /* 1.7: the datatypes object of the IMAGE= picture, disposed at the end */
 
 BOOL bDEBUG = FALSE;
 BOOL bQUIET = FALSE;
@@ -282,8 +283,12 @@ ULONG GetReqImage(LONG opts[OPT_COUNT])
                     EndImage;
                 */
 
-                if (picture = LoadPicture(s))
+                /* 1.6: an icon (.info) is read with icon.library first - a PNG icon is a
+                   picture for png.datatype too, but without a mask plane, so its
+                   transparent pixels came out black (A1200.info, 22.11.2026) */
+                if (!OwnLoadIcon(s, screen) && (picture = LoadPicture(s)))
                 {
+                    ReqPicture = picture;   /* 1.7: kept, so it can be disposed (see the end of main) */
                     struct BitMapHeader * bitMapHeader = NULL;
 
                     GetDTAttrs(picture, PDTA_BitMapHeader, &bitMapHeader, TAG_DONE);
@@ -331,7 +336,7 @@ ULONG GetReqImage(LONG opts[OPT_COUNT])
                 }
                 else if (OwnLoadIcon(s, screen))
                 {
-                    /* 1.5: not a picture for datatypes, but a Workbench icon.  For
+                    /* 1.5/1.6: a Workbench icon, read with icon.library.  For
                        requester.class V47+ it is drawn into a bitmap and passed as
                        the image; below V47 the own requester draws it itself. */
                     if (RequesterBase && RequesterBase->lib_Version >= 47)
@@ -596,6 +601,13 @@ int main(void)
     }
 
     OwnCleanup();           /* 1.5: icon, its bitmap, the libraries of ownreq.c */
+
+    /* 1.7: the picture object was never disposed: datatypes kept the picture file
+       locked after RAChoice had ended (Delete: "object is in use", until the next
+       restart).  Disposed after the image and the own requester that showed its
+       bitmap.  NULL is a valid input (datatypes.doc, DisposeDTObject). */
+    DisposeDTObject(ReqPicture);
+    ReqPicture = NULL;
 
 #ifdef OWNREQ_TEST
     OwnStackReport();

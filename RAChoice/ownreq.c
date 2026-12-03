@@ -1,4 +1,4 @@
-/* ownreq.c - RAChoice 1.5: the icon loader and RAChoice's own requester window.
+/* ownreq.c - RAChoice 1.5 to 1.7: the icon loader and RAChoice's own requester window (1.6: the body-text codes).
  *
  * Why (CaffeineOS, 13.11.2026): every IMAGE= that CaffeineOS scripts pass is a Workbench icon (.info).
  *  - requester.class shows a picture only from V47 on (NDK 3.2 classes/requester.h: REQ_Image "(V47)"; the NDK 3.9
@@ -11,6 +11,7 @@
  * class is older than V47 and there is a picture to show.  Everything here only ADDS a picture: every function
  * reports failure and the caller then does exactly what RAChoice 1.4 did.
  *
+ * Part of the CaffeineOS build of RAChoice by Philippe CARPENTIER (flype44), github.com/flype44/AmigaOS.
  * (c) 2026 Pedro Cotter for the CaffeineOS build; MPL-2.0 like RAChoice itself. */
 #include <exec/types.h>
 #include <exec/memory.h>
@@ -178,11 +179,88 @@ void OwnCleanup(void)
 
 /* ---- the requester ------------------------------------------------------------------------------------------- */
 
+/* ---- the body text: the codes of requester.class (1.6) --------------------------------------------------------
+ * requester.class reads these codes in its body text (NDK 3.2 R4 requester_cl.doc, REQ_BodyText):
+ *   ESC u, ESC b, ESC i   soft style underline / bold / italic
+ *   ESC n                 soft style back to normal
+ *   ESC l, ESC c, ESC r   left justify / centre / right justify the following text
+ *   ESC 1 .. ESC 9        front pen = dri_Pens[n] ("the offset into the drinfo->dri_Pens array")
+ *   ESC f[font/size]      a font for the following text
+ * 1.5 drew them as characters (Emu68Info writes ESC b ... ESC n around its headings: on OS 3.9 the own requester
+ * showed "sb...sn", 22.11.2026).  1.6 splits the body into its plain characters and, for every character, the
+ * style bits, the justification and the pen in force there.  ESC f[...] is taken out and the screen font kept
+ * (every row has the same height here).  ESC u/b/i add to the style until ESC n.  An ESC followed by any other
+ * character: both are left out, as requester.class 42.10 does (measured on the A500, 22.11.2026).
+ * Measured 22.11.2026 with the same text (test16/out): requester.class 42.10 (OS 3.9, A500 + A1200) and 47.11
+ * (OS 3.2.3, A600) both leave a row after ESC c or ESC r LEFT justified, so the own requester takes the codes out
+ * and does the same; both classes switch to the font of ESC f[...] (here it is taken out, the screen font kept);
+ * 42.10 draws ESC <n> in dri_Pens[n] like here (47.11 shows other colours - the own requester does not come on 3.2). */
+#define ST_STYLE   (FSF_UNDERLINED | FSF_BOLD | FSF_ITALIC)
+#define ST_ALIGN   0x18
+#define ST_CENTRE  0x08
+#define ST_RIGHT   0x10
+#define PEN_TEXT   0xFF
+
+static BOOL parse_body(CONST_STRPTR body, char **pt, UBYTE **pst, UBYTE **ppn)
+{
+    LONG n = strlen((const char *)body), i, o = 0;
+    UBYTE st = 0, pn = PEN_TEXT;
+    char *t = AllocVec(n + 1, MEMF_ANY);
+    UBYTE *s = AllocVec(n + 1, MEMF_ANY), *p = AllocVec(n + 1, MEMF_ANY);
+
+    if (!t || !s || !p) {
+        if (t) FreeVec(t);
+        if (s) FreeVec(s);
+        if (p) FreeVec(p);
+        return FALSE;
+    }
+    for (i = 0; i < n; i++) {
+        UBYTE c = body[i];
+
+        if (c == 0x1B) {
+            UBYTE k = (i + 1 < n) ? body[i + 1] : 0;
+
+            if (!k) break;                                  /* an ESC at the very end */
+            switch (k) {
+            case 'u': st |= FSF_UNDERLINED; i++; continue;
+            case 'b': st |= FSF_BOLD; i++; continue;
+            case 'i': st |= FSF_ITALIC; i++; continue;
+            case 'n': st &= ~ST_STYLE; i++; continue;
+            case 'l': st &= ~ST_ALIGN; i++; continue;
+            case 'c': st = (st & ~ST_ALIGN) | ST_CENTRE; i++; continue;
+            case 'r': st = (st & ~ST_ALIGN) | ST_RIGHT; i++; continue;
+            case 'f':
+                if (i + 2 < n && body[i + 2] == '[') {
+                    LONG j = i + 3;
+                    while (j < n && body[j] != ']') j++;
+                    if (j < n) { i = j; continue; }     /* ESC f[...] left out */
+                }
+                i++;                                        /* ESC f without [...]: both left out */
+                continue;
+            default:
+                if (k >= '1' && k <= '9') { pn = k - '0'; i++; continue; }
+                i++;                                        /* another code: left out with its letter, as */
+                continue;                                   /* requester.class 42.10 does (measured 22.11.) */
+            }
+        }
+        t[o] = c;
+        s[o] = st;
+        p[o] = pn;
+        o++;
+    }
+    t[o] = 0;
+    *pt = t;
+    *pst = s;
+    *ppn = p;
+    return TRUE;
+}
+
 struct OwnLayout {
     struct RastPort *rp;
     struct DrawInfo *dri;
     APTR vi;
-    CONST_STRPTR body;
+    const char *t;                    /* the body without its codes (parse_body) */
+    const UBYTE *st, *pn;             /* per character: style bits + justification, pen */
     LONG picW, picH;
     LONG boxX, boxY, boxW, boxH;      /* the body box, window coordinates */
     LONG textW, fh, baseline;
@@ -193,51 +271,115 @@ struct OwnLayout {
     BOOL scroll;                      /* more rows than fit: cursor keys move, the last row is a hint */
 };
 
-typedef void (*RowFn)(struct OwnLayout *, CONST_STRPTR, LONG, LONG);
+typedef void (*RowFn)(struct OwnLayout *, LONG, LONG, LONG);
+
+/* The characters from i on (up to e) that share style and pen: one Text() call. */
+static LONG run_end(struct OwnLayout *L, LONG i, LONG e)
+{
+    LONG j = i + 1;
+    while (j < e && (L->st[j] & ST_STYLE) == (L->st[i] & ST_STYLE) && L->pn[j] == L->pn[i]) j++;
+    return j;
+}
+
+/* Bold and italic through the soft style; underline is drawn by put_row() itself.  Measured 22.11.2026 on the A500
+ * (OS 3.9, graphics.library 40.29, Dina.font/13, tf_Baseline 9): with FSF_UNDERLINED set (rp_AlgoStyle $01) Text()
+ * underlined a run that starts a row, but not a run that follows other text in the same row
+ * (test16/out/probe_under.png: "UNDER-ALONE" underlined, "AAA UNDER BBB" not). */
+static void use_style(struct OwnLayout *L, ULONG style)
+{
+    SetSoftStyle(L->rp, style & ~FSF_UNDERLINED, AskSoftStyle(L->rp));
+}
+
+/* Width of the characters s .. s+len-1 drawn run by run with their styles, as Text() advances cp_x ("the current
+ * attributes", graphics.doc TextLength), plus what the last run renders beyond its advance (TextExtent MaxX). */
+static LONG row_width(struct OwnLayout *L, LONG s, LONG len)
+{
+    LONG w = 0, i = s, e = s + len;
+
+    while (i < e) {
+        LONG j = run_end(L, i, e), adv;
+
+        use_style(L, L->st[i] & ST_STYLE);
+        adv = TextLength(L->rp, (STRPTR)(L->t + i), j - i);
+        w += adv;
+        if (j == e) {
+            struct TextExtent te;
+            TextExtent(L->rp, (STRPTR)(L->t + i), j - i, &te);
+            if (te.te_Extent.MaxX + 1 > adv) w += te.te_Extent.MaxX + 1 - adv;
+        }
+        i = j;
+    }
+    use_style(L, 0);
+    return w;
+}
+
+/* How many of the characters s .. s+len-1 fit into width pixels, run by run. */
+static LONG fit_row(struct OwnLayout *L, LONG s, LONG len, LONG width)
+{
+    LONG acc = 0, i = s, e = s + len;
+
+    while (i < e) {
+        LONG j = run_end(L, i, e), w;
+
+        use_style(L, L->st[i] & ST_STYLE);
+        w = TextLength(L->rp, (STRPTR)(L->t + i), j - i);
+        if (acc + w <= width) {
+            acc += w;
+            i = j;
+            continue;
+        }
+        {
+            struct TextExtent te;
+            LONG k = (width - acc > 0) ? (LONG)TextFit(L->rp, (STRPTR)(L->t + i), j - i, &te, NULL, 1, width - acc, L->fh + 1) : 0;
+            use_style(L, 0);
+            return (i - s) + k;
+        }
+    }
+    use_style(L, 0);
+    return len;
+}
 
 /* Walks the rows of the body text: every line (LF) is a row; with L->wrap a line wider than that many pixels is
- * broken after the last blank that fits (or where it must).  Calls f(row text, length, row number); returns the
- * number of rows.  L->rp must carry the font. */
+ * broken after the last blank that fits (or where it must).  Calls f(first character, length, row number); returns
+ * the number of rows.  L->rp must carry the font. */
 static LONG each_row(struct OwnLayout *L, RowFn f)
 {
-    LONG row = 0;
-    CONST_STRPTR s = L->body;
+    LONG row = 0, s = 0;
 
     for (;;) {
-        CONST_STRPTR e = s;
-        LONG len;
+        LONG e = s, len;
 
-        while (*e && *e != '\n') e++;
+        while (L->t[e] && L->t[e] != '\n') e++;
         len = e - s;
         if (!L->wrap || !len) {
             if (f) f(L, s, len, row);
             row++;
         } else {
+            LONG p = s;
             while (len > 0) {
-                struct TextExtent te;
-                LONG fit = TextFit(L->rp, (STRPTR)s, len, &te, NULL, 1, L->wrap, L->fh + 1);
+                LONG fit = fit_row(L, p, len, L->wrap);
 
                 if (fit <= 0) fit = 1;                      /* one glyph wider than the box: move on all the same */
                 if (fit < len) {
                     LONG k = fit;
-                    while (k > 0 && s[k - 1] != ' ') k--;
+                    while (k > 0 && L->t[p + k - 1] != ' ') k--;
                     if (k > 0) fit = k;                     /* break after the last blank that fits */
                 }
-                if (f) f(L, s, fit, row);
+                if (f) f(L, p, fit, row);
                 row++;
-                s += fit;
+                p += fit;
                 len -= fit;
             }
         }
-        if (!*e) break;
+        if (!L->t[e]) break;
         s = e + 1;
     }
     return row;
 }
 
-static void measure_row(struct OwnLayout *L, CONST_STRPTR s, LONG len, LONG row)
+static void measure_row(struct OwnLayout *L, LONG s, LONG len, LONG row)
 {
-    LONG w = len ? TextLength(L->rp, (STRPTR)s, len) : 0;
+    LONG w = len ? row_width(L, s, len) : 0;
     (void)row;
     if (w > L->textW) L->textW = w;
 }
@@ -250,6 +392,7 @@ static LONG text_top(struct OwnLayout *L)
     return L->boxY + PAD + (L->picH > h ? (L->picH - h) / 2 : 0);
 }
 
+/* A plain text (the scroll hint) in the pen set before. */
 static void put_text(struct OwnLayout *L, CONST_STRPTR s, LONG len, LONG line)
 {
     LONG x = text_left(L);
@@ -264,9 +407,40 @@ static void put_text(struct OwnLayout *L, CONST_STRPTR s, LONG len, LONG line)
     }
 }
 
-static void draw_row(struct OwnLayout *L, CONST_STRPTR s, LONG len, LONG row)
+/* A row of the body: left justified, drawn run by run in their styles and pens (underline drawn here), never
+ * beyond the box. */
+static void put_row(struct OwnLayout *L, LONG s, LONG len, LONG line)
 {
-    if (row >= L->first && row < L->first + L->visible) put_text(L, s, len, row - L->first);
+    LONG x0 = text_left(L), right = L->boxX + L->boxW - PAD, room = right - x0, x = x0, i, e = s + len, by, uy;
+
+    if (len <= 0 || room <= 0) return;
+    /* ESC c / ESC r: not applied - see parse_body (both classes leave the rows left justified) */
+    by = text_top(L) + line * L->fh + L->baseline;
+    uy = (L->baseline + 1 < L->fh) ? by + 1 : by;                 /* the underline: the row under the baseline */
+    Move(L->rp, x, by);
+    for (i = s; i < e; ) {
+        LONG j = run_end(L, i, e), k, left = right - L->rp->cp_x, x1 = L->rp->cp_x;
+        UBYTE pen = L->pn[i];
+        struct TextExtent te;
+
+        if (left <= 0) break;
+        use_style(L, L->st[i] & ST_STYLE);
+        SetAPen(L->rp, L->dri->dri_Pens[(pen != PEN_TEXT && pen < L->dri->dri_NumPens) ? pen : TEXTPEN]);
+        k = (LONG)TextFit(L->rp, (STRPTR)(L->t + i), j - i, &te, NULL, 1, left, L->fh + 1);
+        if (k > 0) {
+            Text(L->rp, (STRPTR)(L->t + i), k);
+            if ((L->st[i] & FSF_UNDERLINED) && L->rp->cp_x > x1) RectFill(L->rp, x1, uy, L->rp->cp_x - 1, uy);
+        }
+        if (k < j - i) break;
+        i = j;
+    }
+    use_style(L, 0);
+    SetAPen(L->rp, L->dri->dri_Pens[TEXTPEN]);
+}
+
+static void draw_row(struct OwnLayout *L, LONG s, LONG len, LONG row)
+{
+    if (row >= L->first && row < L->first + L->visible) put_row(L, s, len, row - L->first);
 }
 
 static void draw_all(struct OwnLayout *L, BOOL erase)
@@ -338,6 +512,8 @@ LONG OwnRequester(struct Screen *pubScreen, CONST_STRPTR title, CONST_STRPTR bod
     struct Gadget *glist = NULL, *gad, *btn[MAXBUTTONS];
     struct NewGadget ng;
     char *labels = NULL, *lab[MAXBUTTONS];
+    char *btext = NULL;
+    UBYTE *bstyle = NULL, *bpen = NULL;
     char hot[MAXBUTTONS];
     LONG labw[MAXBUTTONS];
     LONG n = 0, i, result = -1, btnW, btnH, innerW, innerH, minBtn = 0, top, left, maxW, maxH, titleW, picCol;
@@ -385,8 +561,11 @@ LONG OwnRequester(struct Screen *pubScreen, CONST_STRPTR title, CONST_STRPTR bod
     if (n < 1) goto out;
 
     /* sizes: first the text as it is, then wrapped and cut down to what the screen can show */
+    if (!parse_body(body, &btext, &bstyle, &bpen)) goto out;
     L.rp = &trp;
-    L.body = body;
+    L.t = btext;
+    L.st = bstyle;
+    L.pn = bpen;
     L.fh = font->tf_YSize;
     L.baseline = font->tf_Baseline;
     L.picW = ownIcon ? ownIconW : (ownPicture ? ownPicW : 0);
@@ -469,6 +648,17 @@ LONG OwnRequester(struct Screen *pubScreen, CONST_STRPTR title, CONST_STRPTR bod
     SetFont(win->RPort, font);
     L.rp = win->RPort;
     draw_all(&L, FALSE);
+#ifdef OWNREQ_TEST
+    {
+        ULONG ask = AskSoftStyle(win->RPort), got = SetSoftStyle(win->RPort, FSF_UNDERLINED, ask);
+        printf("ownreq test: tf_Baseline %d tf_YSize %d\n", font->tf_Baseline, font->tf_YSize);
+        printf("ownreq test: font %s/%d tf_Style $%02x tf_Flags $%02x, AskSoftStyle $%02lx, SetSoftStyle(UNDERLINED) -> $%02lx, rp_AlgoStyle $%02x\n",
+               font->tf_Message.mn_Node.ln_Name ? font->tf_Message.mn_Node.ln_Name : "?", font->tf_YSize, font->tf_Style,
+               font->tf_Flags, (unsigned long)ask, (unsigned long)got, win->RPort->AlgoStyle);
+        SetSoftStyle(win->RPort, 0, ask);
+        fflush(stdout);
+    }
+#endif
     if (debug) {
         printf("ownreq: window %d %d %d %d, text rows %ld, shown %ld%s%s\n", win->LeftEdge, win->TopEdge, win->Width,
                win->Height, (long)L.rows, (long)L.visible, L.wrap ? ", wrapped" : "", toobig ? ", too big for the class" : "");
@@ -524,6 +714,9 @@ out:
     if (win) CloseWindow(win);
     if (glist) FreeGadgets(glist);
     if (labels) FreeVec(labels);
+    if (btext) FreeVec(btext);
+    if (bstyle) FreeVec(bstyle);
+    if (bpen) FreeVec(bpen);
     if (L.vi) FreeVisualInfo(L.vi);
     if (L.dri) FreeScreenDrawInfo(scr, L.dri);
     if (locked) UnlockPubScreen(NULL, locked);

@@ -1,5 +1,5 @@
-RAChoice 1.3 / 1.4 / 1.5 - CaffeineOS build
-===========================================
+RAChoice 1.3 to 1.7 - CaffeineOS build
+======================================
 
 RAChoice by Philippe CARPENTIER (flype44) shows a ReAction requester
 (requester.class, V47) from an AmigaDOS script, like RequestChoice.  This is
@@ -171,6 +171,79 @@ of 14.11.2026.
   has); the release build's own requester on a system with Kickstart 47
   and the 3.9 requester.class (the A600 run used the test build).
 
+
+1.6 (22.11.2026) - the codes of the body text in the own requester.
+  The fault: Emu68Info writes ESC b ... ESC n around
+  its headings (C:Emu68Info AMIGA: "bAmiga hardware information:n").
+  requester.class turns them into bold; 1.5's own requester (OS 3.9 with a
+  picture) drew them as characters: "sbAmiga hardware information:sn".
+  What 1.6 does (ownreq.c only; RAChoice.c gets the new version string):
+  the body is split into its characters and, for each, the style and pen
+  in force there (the code list of requester.class, NDK 3.2 R4
+  requester_cl.doc, REQ_BodyText).
+    - ESC b / ESC i / ESC u: bold / italic / underline, adding up until
+      ESC n.  Bold and italic through SetSoftStyle(); the underline is a
+      line drawn under the run, because Text() with FSF_UNDERLINED
+      underlined only a run that starts a row (measured on the A500,
+      graphics.library 40.29, Dina.font/13).
+    - ESC 1..9: pen dri_Pens[n], as requester.class 42.10 draws it.
+    - ESC l / ESC c / ESC r: taken out, rows stay left justified - what
+      requester.class 42.10 (OS 3.9) AND 47.11 (OS 3.2.3) did with the same
+      text, although the 3.2 autodoc describes centring.
+    - ESC f[font/size]: taken out, the screen font is kept (both classes
+      switch to that font; here every row keeps one height).  The one
+      difference to the class that is left.
+    - ESC with any other letter: both left out, as 42.10 does.
+    - widths, wrapping and clipping count the text run by run in its style
+      (TextLength / TextFit with the soft style set), so a bold word moves
+      the rest of the row like in the class.
+  Tested 22.11.2026, the program started from RAM: (the test scripts are kept
+  with the CaffeineOS project):
+    - A500 (an Amiga with a PiStorm (Emu68), Pi 4B, OS 3.9, requester.class
+      42.10) and A1200 (PiStorm32-lite (Emu68), OS 3.9, 42.10): the same
+      code text through the class (no IMAGE), 1.5 and 1.6 with the icon;
+      Emu68Info AMIGA with 1.5 and 1.6 (heading "sb...sn" -> bold); a line
+      of 40 styled words wider than the screen (wrapped between words,
+      styles kept); Emu68Info HELP (window 612 x 718, title bold).  Every
+      window closed with its hot key, answer 0.
+    - A600 (PiStorm (Emu68), OS 3.2.3, requester.class 47.11): the class
+      draws the code text itself; the TEST build with RAChoiceTest=1 forces
+      the own requester: same picture as on 3.9.  (Release builds never
+      open the own requester on V47.)
+  Second 1.6 change (22.11.2026, same day, before any release): an IMAGE=
+  ending in .info is read with icon.library FIRST, datatypes only when that
+  fails.  SYS:System/Emu68/img/A1200.info is a PNG icon (RGBA, 1460 of 3604
+  pixels alpha 0); png.datatype took it as a picture without a mask plane
+  (DEBUG: MaskPlane 0x00000000) and its transparent pixels came out black
+  (1.5 had the same fault; RAChoice 1.3 on the A1200 showed no picture at
+  all).  Drawn by icon.library it is transparent.  Classic icons took the
+  icon.library way before already (no datatype reads them on 3.9 / 3.2.3),
+  so for them nothing changes.  Tested: A1200 (OS 3.9, own requester) and
+  A600 (OS 3.2.3, requester.class 47.11 with the
+  icon drawn into a bitmap) with A1200.info, A500.info, Emu68Info.r.info:
+  route icon.library for all three, the PNG icon on the window background.
+  The A500 was off the network for this second test.
+  Still open: a picture file (not an icon) with a mask plane is drawn by the
+  own requester without its mask (as in 1.5) - no CaffeineOS script passes one.
+  NOT TESTED: a 9317 system; tabs in the body (drawn as by 1.5).
+
+1.7 (29.11.2026) - the picture file is free again after the requester.  In the
+CaffeineOS 9318 preview update of 30.11.2026.
+  An IMAGE= that is not an icon is loaded with NewDTObject() (LoadPicture)
+  and the object was never disposed.  datatypes kept the picture file open
+  for it, so after RAChoice had ended the file could not be deleted or
+  replaced ("object is in use", also after Avail FLUSH) until the next
+  restart.  The object is now kept (ReqPicture) and disposed at the end,
+  after the image and the own requester that showed its bitmap
+  (DisposeDTObject: datatypes.library V39, NULL is a valid input).  Icons
+  (.info) go through icon.library and never had the fault.
+  Tested (programs run from RAM:): A1200 (OS 3.9,
+  requester.class 42.10, own requester) and A600 (OS 3.2.3, requester.class
+  47.11): 1.6: a .png picture stays locked after the requester (Delete rc
+  20); 1.7: Delete rc 0; an .info picture and no IMAGE=: answer 0 as
+  before; ten more .png requesters: all answered, free memory after Avail
+  FLUSH unchanged (A1200 0 bytes, A600 +3168).
+  NOT TESTED: the A500, a 9317 system; a picture with a mask plane.
 
 Build: bash build.sh              (RAChoice.c + ownreq.c -> RAChoice)
        bash build.sh test         also RAChoice.test: variable RAChoiceTest
